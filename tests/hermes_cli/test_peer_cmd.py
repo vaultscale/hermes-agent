@@ -1,14 +1,235 @@
 """Tests for ``hermes peer`` — cross-machine bot-to-bot DMs."""
 
+import argparse
 import json
+import socket
+import ssl
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from socketserver import BaseRequestHandler, TCPServer
 from types import SimpleNamespace
+from urllib.parse import urlsplit
 
 import pytest
+from truststore._ssl_constants import _original_SSLContext
 
 from agent.turn_author import TURN_AUTHOR_ENV
 from hermes_cli.subcommands import peer as peer_cmd
+from tests.fakes.providers.oauth_token_server import make_test_ca
+
+
+@pytest.fixture
+def peer_check_tls(tmp_path, monkeypatch):
+    ca = make_test_ca(tmp_path, ["127.0.0.1", "localhost"])
+    server_ctx = _original_SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_ctx.load_cert_chain(ca.leaf_pem, ca.leaf_key)
+    client_ctx = _original_SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    client_ctx.load_verify_locations(ca.ca_pem)
+    monkeypatch.setattr(ssl, "create_default_context", lambda: client_ctx)
+    return server_ctx
+
+
+@pytest.mark.parametrize("scheme,status,readiness,key,auth,expected", [
+    ("http", 200, "ok", "fixture-key", "skipped_plaintext", "ok"),
+    ("http", 401, None, "fixture-key", "skipped_plaintext", "not_tested"),
+    ("https", 200, "ok", "fixture-key", "not_verified", "ok"),
+    ("https", 200, "degraded", "fixture-key", "not_verified", "degraded"),
+    ("https", 401, None, "fixture-key", "rejected", "not_tested"),
+    ("https", 403, None, "fixture-key", "rejected", "not_tested"),
+    ("https", 401, None, "", "missing_key", "not_tested"),
+    ("https", 200, None, "fixture-key", "not_verified", "unexpected_response"),
+    ("https", 302, None, "fixture-key", "not_verified", "http_error"),
+])
+def test_peer_check_reports_outbound_only_without_leaking_or_writing(
+    monkeypatch, capsys, peer_check_tls, scheme, status, readiness, key, auth, expected,
+):
+    requests = []
+
+    class HealthPeer(_ProfilePeer):
+        def _answer(self):
+            requests.append((self.command, self.path, self.headers.get("Authorization")))
+            return status, {
+                "platform": "hermes-agent", "readiness": {"status": readiness},
+                "detail": "private.example 10.0.0.1 fixture-key",
+            }
+
+        def end_headers(self):
+            if status == 302:
+                self.send_header("Location", "/must-not-follow")
+            super().end_headers()
+
+    with HTTPServer(("127.0.0.1", 0), HealthPeer) as server:
+        if scheme == "https":
+            server.socket = peer_check_tls.wrap_socket(server.socket, server_side=True)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            monkeypatch.setattr(peer_cmd, "_load_peers", lambda **kw: {
+                "box": {"url": f"{scheme}://127.0.0.1:{server.server_port}", "note": "private.example"},
+            })
+            monkeypatch.setattr(peer_cmd, "_peer_secret", lambda name: key)
+
+            def reject_write(*args):
+                pytest.fail("a connection check must not save peers")
+
+            monkeypatch.setattr(peer_cmd, "_save_peers", reject_write)
+            parser = argparse.ArgumentParser()
+            peer_cmd.build_peer_parser(parser.add_subparsers())
+            args = parser.parse_args(["peer", "check", "box/researcher", "--json"])
+            assert args.func(args) == 1
+        finally:
+            server.shutdown()
+            thread.join()
+
+    expected_header = f"Bearer {key}" if scheme == "https" and key else None
+    assert requests == [("GET", "/p/researcher/health/detailed", expected_header)]
+    captured = capsys.readouterr()
+    assert not captured.err
+    for private in ("127.0.0.1", "10.0.0.1", "private.example", "fixture-key"):
+        assert private not in captured.out
+    assert json.loads(captured.out) == {
+        "dns": "not_applicable", "transport": "connected", "tls": "verified" if scheme == "https" else "not_applicable",
+        "auth": auth, "readiness": expected, "http_status": status, "inbound": "not_tested",
+    }
+
+
+@pytest.mark.parametrize("failure,host,dns,transport", [
+    (socket.gaierror(socket.EAI_NONAME, "private.example"), "private.example", "failed", "not_tested"),
+    (ConnectionRefusedError("10.0.0.1"), "127.0.0.1", "not_applicable", "failed"),
+])
+def test_peer_check_separates_dns_from_tcp_failure(monkeypatch, capsys, failure, host, dns, transport):
+    def no_connection(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(socket, "create_connection", no_connection)
+    monkeypatch.setattr(peer_cmd, "_load_peers", lambda **kw: {"box": {"url": f"http://{host}"}})
+    monkeypatch.setattr(peer_cmd, "_peer_secret", lambda name: "fixture-key")
+    parser = argparse.ArgumentParser()
+    peer_cmd.build_peer_parser(parser.add_subparsers())
+    args = parser.parse_args(["peer", "check", "box", "--json"])
+    assert args.func(args) == 1
+    captured = capsys.readouterr()
+    assert not captured.err
+    assert json.loads(captured.out) == {
+        "dns": dns, "transport": transport, "tls": "not_applicable", "auth": "not_tested",
+        "readiness": "not_tested", "http_status": None, "inbound": "not_tested",
+    }
+
+
+def test_peer_check_does_not_send_key_after_failed_tls(monkeypatch, capsys):
+    received = []
+
+    class PlaintextEndpoint(BaseRequestHandler):
+        def handle(self):
+            self.request.settimeout(5)
+            received.append(self.request.recv(4096))
+            self.request.sendall(b"HTTP/1.0 400 Bad Request\r\n\r\n")
+
+    with TCPServer(("127.0.0.1", 0), PlaintextEndpoint) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"https://127.0.0.1:{server.server_address[1]}"
+            monkeypatch.setattr(peer_cmd, "_load_peers", lambda **kw: {"box": {"url": url}})
+            monkeypatch.setattr(peer_cmd, "_peer_secret", lambda name: "fixture-key")
+            parser = argparse.ArgumentParser()
+            peer_cmd.build_peer_parser(parser.add_subparsers())
+            args = parser.parse_args(["peer", "check", "box", "--json"])
+            assert args.func(args) == 1
+        finally:
+            server.shutdown()
+            thread.join()
+
+    assert received and received[0].startswith(b"\x16")  # TLS handshake, not an HTTP request.
+    assert b"fixture-key" not in received[0]
+    assert json.loads(capsys.readouterr().out) == {
+        "dns": "not_applicable", "transport": "connected", "tls": "failed", "auth": "not_tested",
+        "readiness": "not_tested", "http_status": None, "inbound": "not_tested",
+    }
+
+
+@pytest.mark.parametrize("phase", ["dns", "tls"])
+def test_peer_check_deadline_prevents_late_authenticated_requests(monkeypatch, peer_check_tls, phase):
+    release = threading.Event()
+    entered = []
+    requests = []
+
+    def delay(operation):
+        def delayed(*args, **kwargs):
+            entered.append(threading.current_thread())
+            release.wait(2.5)
+            return operation(*args, **kwargs)
+        return delayed
+
+    class HealthPeer(_ProfilePeer):
+        def _answer(self):
+            requests.append(self.headers.get("Authorization"))
+            return 200, {"platform": "hermes-agent", "readiness": {"status": "ok"}}
+
+    monkeypatch.setattr(peer_cmd, "CHECK_TIMEOUT_S", 0.5)
+    if phase == "dns":
+        monkeypatch.setattr(socket, "getaddrinfo", delay(socket.getaddrinfo))
+    else:
+        monkeypatch.setattr(ssl, "create_default_context", delay(ssl.create_default_context))
+
+    with HTTPServer(("127.0.0.1", 0), HealthPeer) as server:
+        server.socket = peer_check_tls.wrap_socket(server.socket, server_side=True)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = urlsplit(f"https://localhost:{server.server_port}/health/detailed")
+            started = time.monotonic()
+            result = peer_cmd._probe_peer_health(url, url.hostname, url.port, "fixture-key")
+            assert time.monotonic() - started < 2
+            assert entered and entered[0].daemon
+            assert result.auth == "not_tested"
+            assert (result.transport if phase == "dns" else result.tls) == "timeout"
+        finally:
+            release.set()
+            if entered and entered[0] is not threading.current_thread():
+                entered[0].join(timeout=2)
+            server.shutdown()
+            thread.join(timeout=2)
+
+    assert not entered[0].is_alive()
+    assert requests == []
+
+
+def test_peer_check_deadline_bounds_drip_fed_body(monkeypatch):
+    stop = threading.Event()
+    disconnected = threading.Event()
+
+    class SlowResponse(BaseRequestHandler):
+        def handle(self):
+            with self.request.makefile("rb") as request:
+                for line in request:
+                    if line == b"\r\n":
+                        break
+            try:
+                self.request.sendall(b"HTTP/1.0 200 OK\r\n\r\n")
+                until = time.monotonic() + 2.5
+                while time.monotonic() < until and not stop.wait(0.025):
+                    self.request.sendall(b" ")
+            except (BrokenPipeError, ConnectionResetError):
+                disconnected.set()
+
+    monkeypatch.setattr(peer_cmd, "CHECK_TIMEOUT_S", 0.5)
+    with TCPServer(("127.0.0.1", 0), SlowResponse) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = urlsplit(f"http://127.0.0.1:{server.server_address[1]}/health/detailed")
+            started = time.monotonic()
+            result = peer_cmd._probe_peer_health(url, url.hostname, url.port, "fixture-key")
+            assert time.monotonic() - started < 2
+            assert result.http_status == 200
+            assert result.readiness == "timeout"
+            assert disconnected.wait(2)
+        finally:
+            stop.set()
+            server.shutdown()
+            thread.join(timeout=2)
 
 
 # ── target parsing ───────────────────────────────────────────────────────────

@@ -13,13 +13,22 @@ from __future__ import annotations
 
 import argparse
 import http.client
+import ipaddress
 import json
 import re
+import socket
+import ssl
 import sys
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from contextlib import suppress
+from contextvars import copy_context
+from dataclasses import asdict, dataclass, replace
+
 from utils.text import sanitize_display_text
 
 BOT_CHAT_TITLE = "Bot Chat"
@@ -36,16 +45,18 @@ _UNKNOWN_PROFILE_ERROR = "Unknown or unconfigured profile"
 # One synchronous agent turn can legitimately take minutes.
 DM_TIMEOUT_S = 600
 LIST_TIMEOUT_S = 30
+CHECK_TIMEOUT_S = 5
+_HEALTH_BODY_LIMIT = 128 * 1024
 
 
 def _peer_key_env(name: str) -> str:
     return f"HERMES_PEER_{name.upper().replace('-', '_')}_KEY"
 
 
-def _load_peers() -> dict:
-    from hermes_cli.config import load_config
+def _load_peers(*, backup: bool = True) -> dict:
+    from hermes_cli.config_store import ConfigLayer, ConfigStore
 
-    cfg = load_config() or {}
+    cfg = ConfigStore.active().read(ConfigLayer.MERGED, backup=backup)
     peers = cfg.get("bot_peers")
     return peers if isinstance(peers, dict) else {}
 
@@ -337,6 +348,205 @@ def _peer_list(args) -> int:
     return 0
 
 
+@dataclass
+class _PeerHealth:
+    dns: str = "not_tested"
+    transport: str = "not_tested"
+    tls: str = "not_tested"
+    auth: str = "not_tested"
+    readiness: str = "not_tested"
+    http_status: int | None = None
+    inbound: str = "not_tested"
+
+
+class _PeerHealthConnection(http.client.HTTPConnection):
+    # Don't implicitly reconnect when sending a request on a closed socket.
+    auto_open = 0
+
+    def __init__(self, host: str, port: int, deadline: float):
+        super().__init__(host, port, timeout=CHECK_TIMEOUT_S)
+        self.deadline = deadline
+        self._request_socket: socket.socket | None = None
+
+    def remaining(self) -> float:
+        budget = self.deadline - time.monotonic()
+        if budget <= 0:
+            raise TimeoutError
+        return budget
+
+    def send(self, data) -> None:
+        sock = self.sock
+        assert sock is not None  # Only an explicitly connected socket may send.
+        # Keep the socket even if getresponse() transfers it to a closing response.
+        self._request_socket = sock
+        sock.settimeout(self.remaining())
+        super().send(data)
+
+    def abort_request(self) -> None:
+        sock = self._request_socket
+        if sock is not None:
+            with suppress(OSError):
+                # Interrupt the underlying I/O without touching TLS or HTTP state
+                # owned by the worker. This also interrupts a drip-fed response.
+                socket.socket.shutdown(sock, socket.SHUT_RDWR)
+
+
+def _read_peer_health(conn: http.client.HTTPConnection, path: str, key: str, result: _PeerHealth) -> None:
+    auth = "not_verified" if key else "missing_key"
+    if key and result.tls != "verified":
+        auth, key = "skipped_plaintext", ""
+    elif key and not re.fullmatch(r"[!-~]+", key):
+        auth, key = "invalid_key", ""
+    result.auth = auth
+    headers = {"Authorization": f"Bearer {key}"} if key else {}
+    try:
+        conn.request("GET", path, headers=headers)
+        with conn.getresponse() as response:
+            result.http_status = response.status
+            if response.status in (401, 403):
+                if key:
+                    result.auth = "rejected"
+                return
+            if response.status != 200:
+                result.readiness = "http_error"
+                return
+            body = response.read(_HEALTH_BODY_LIMIT + 1)
+    except TimeoutError:
+        result.readiness = "timeout"
+        return
+    except (OSError, http.client.HTTPException):
+        result.readiness = "unexpected_response"
+        return
+
+    result.readiness = "unexpected_response"
+    try:
+        payload = json.loads(body) if len(body) <= _HEALTH_BODY_LIMIT else None
+    except (ValueError, RecursionError):
+        return
+    if not isinstance(payload, dict) or payload.get("platform") != "hermes-agent":
+        return
+    readiness = payload.get("readiness")
+    status = readiness.get("status") if isinstance(readiness, dict) else None
+    if status in ("ok", "degraded"):
+        result.readiness = status
+
+
+def _probe_peer_health(url: urllib.parse.SplitResult, host: str, port: int | None, key: str) -> _PeerHealth:
+    https = url.scheme == "https"
+    deadline = time.monotonic() + CHECK_TIMEOUT_S
+    # One direct connection to the saved endpoint; neither a proxy nor a redirect gets the key.
+    conn = _PeerHealthConnection(host, port or (443 if https else 80), deadline)
+    result = _PeerHealth(tls="not_tested" if https else "not_applicable")
+    finished = threading.Event()
+
+    def run() -> None:
+        try:
+            _run_peer_health(conn, host, url.path, https, key, result)
+        finally:
+            finished.set()
+
+    context = copy_context()
+    # DNS can outlive a socket timeout, and an active read can outlive any
+    # per-read timeout. Never wait for the worker after the overall deadline.
+    threading.Thread(target=context.run, args=(run,), name="peer-check", daemon=True).start()
+    if finished.wait(max(0.0, deadline - time.monotonic())):
+        return result
+
+    snapshot = replace(result)
+    conn.abort_request()
+    if snapshot.transport != "connected":
+        snapshot.transport = "timeout"
+    elif snapshot.tls == "not_tested":
+        snapshot.tls = "timeout"
+    else:
+        snapshot.readiness = "timeout"
+    return snapshot
+
+
+def _run_peer_health(conn: _PeerHealthConnection, host: str, path: str, https: bool,
+                     key: str, result: _PeerHealth) -> None:
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        resolved = "resolved"
+    else:
+        result.dns = resolved = "not_applicable"
+    try:
+        conn.timeout = conn.remaining()
+        conn.connect()
+        result.dns = resolved
+        conn.remaining()
+    except (socket.gaierror, UnicodeError):
+        result.dns = "failed"
+    except TimeoutError:
+        result.transport = "timeout"
+    except OSError:
+        result.dns = resolved
+        result.transport = "failed"
+    else:
+        result.transport = "connected"
+        if not https or _verify_peer_tls(conn, host, result):
+            _read_peer_health(conn, path, key, result)
+    finally:
+        conn.close()
+
+
+def _verify_peer_tls(conn: _PeerHealthConnection, host: str, result: _PeerHealth) -> bool:
+    from agent.ssl_verify import install_truststore
+
+    sock = conn.sock
+    assert sock is not None  # Called only after a successful TCP connection.
+    try:
+        install_truststore()
+        context = ssl.create_default_context()
+        sock.settimeout(conn.remaining())
+        conn.sock = context.wrap_socket(sock, server_hostname=host)
+        conn.remaining()
+    except TimeoutError:
+        result.tls = "timeout"
+    except (OSError, ValueError):
+        result.tls = "failed"
+    else:
+        result.tls = "verified"
+    return result.tls == "verified"
+
+
+def _peer_check(args) -> int:
+    try:
+        name, profile = _parse_target(args.target)
+        if not _PEER_NAME_RE.fullmatch(name):
+            raise ValueError
+    except ValueError:
+        print("Expected a saved peer name or <peer>/<agent>.", file=sys.stderr)
+        return 2
+    peer = _load_peers(backup=False).get(name)
+    if not isinstance(peer, dict) or not isinstance(peer.get("url"), str):
+        print("No saved gateway URL for that peer. Run: hermes peer list", file=sys.stderr)
+        return 1
+    try:
+        url = urllib.parse.urlsplit(f"{_base_url(peer, profile)}/health/detailed")
+        host, port = url.hostname, url.port
+        if (url.scheme not in ("http", "https") or not host or port == 0
+                or url.username is not None or url.query or url.fragment
+                or not re.fullmatch(r"[!-~]+", url.path) or re.search(r"[\s\x00-\x1f\x7f]", peer["url"])):
+            raise ValueError
+    except ValueError:
+        print("Saved peer URL is not a valid HTTP(S) gateway base URL.", file=sys.stderr)
+        return 1
+
+    result = _probe_peer_health(url, host, port, _peer_secret(name))
+    payload = asdict(result)
+    labels = {"dns": "DNS", "transport": "TCP transport", "tls": "TLS", "auth": "Authentication",
+              "readiness": "Hermes readiness", "http_status": "HTTP status", "inbound": "Inbound"}
+    _emit(args, payload, [
+        "Outbound peer connection check (inbound reachability was not tested).",
+        *(f"{labels[field]}: {str(value).replace('_', ' ') if value is not None else 'not received'}"
+          for field, value in payload.items()),
+    ])
+    # A health response does not attest that the endpoint validated the supplied key.
+    return 1
+
+
 def _peer_run_ctl(args, action: str, peer_name: str, profile: str | None, base: str,
                   key: str) -> int:
     """``status`` / ``stop`` on an asynchronous run."""
@@ -455,7 +665,7 @@ def _peer_dm(args, message: str, peer_name: str, profile: str | None, base: str,
 
 _REGISTRY_ACTIONS = {
     "add": _peer_add, "set": _peer_add, "remove": _peer_remove, "rm": _peer_remove,
-    "list": _peer_list, "ls": _peer_list, None: _peer_list}
+    "list": _peer_list, "ls": _peer_list, "check": _peer_check, None: _peer_list}
 
 
 def cmd_peer(args) -> int:
@@ -502,6 +712,7 @@ def build_peer_parser(subparsers) -> None:
             "Examples:\n"
             "  hermes peer add spark --url http://spark.lan:8377 --key <API_SERVER_KEY>\n"
             "  hermes peer list\n"
+            "  hermes peer check spark/researcher --json\n"
             '  hermes peer dm spark "Message from 🤖 dixie (@dixie): disk status?"\n'
             '  hermes peer dm spark/researcher "..."   # named profile on a multiplexed peer\n'
             "  hermes peer run spark --idempotency-key ticket-123 < long-task.txt\n"
@@ -520,6 +731,10 @@ def build_peer_parser(subparsers) -> None:
     add_p.add_argument("--note", default="", help="Optional description")
 
     peer_sub.add_parser("list", aliases=["ls"], help="List registered peers")
+
+    check_p = peer_sub.add_parser("check", help="Check outbound connectivity to a saved peer without sending a message")
+    check_p.add_argument("target", help="<peer> or <peer>/<agent> (named profile on a multiplexed peer)")
+    check_p.add_argument("--json", action="store_true", help="Emit a redacted JSON diagnostic")
 
     rm_p = peer_sub.add_parser("remove", aliases=["rm"], help="Remove a peer")
     rm_p.add_argument("name", help="Peer name")

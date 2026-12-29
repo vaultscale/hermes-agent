@@ -575,6 +575,7 @@ hermes send --list telegram         # filter by platform
 ```bash
 hermes peer add <name> --url http://host:port --key <API_SERVER_KEY>
 hermes peer list
+hermes peer check <peer>[/<agent>] [--json]
 hermes peer dm <peer>[/<agent>] "message"
 hermes peer run <peer>[/<agent>] --idempotency-key <key> "message"
 hermes peer status <peer>[/<agent>] <run_id>
@@ -597,11 +598,26 @@ its `/p/<profile>/` mirror).
 |--------|-------------|
 | `add <name> --url <URL> [--key <KEY>] [--note TEXT]` | Register or update a peer. The URL goes to `config.yaml` (`bot_peers`); the key is stored as `HERMES_PEER_<NAME>_KEY` in `~/.hermes/.env`. |
 | `list` | List peers and whether each has a key configured. |
+| `check <peer>[/<agent>] [--json]` | Diagnose outbound DNS, TCP, TLS, HTTP access and the gateway's reported readiness without sending a message or changing peer settings. |
 | `dm <peer>[/<agent>] [message]` | Message the peer agent's canonical Bot Chat and print the reply (`--json` for machine-readable output; message falls back to stdin). |
 | `run <peer>[/<agent>] [message]` | Start a long canonical Bot Chat turn asynchronously and return its `run_id`, session ID, and idempotency key (`--json` supported). Reuse `--idempotency-key` when retrying the same request. |
 | `status <peer>[/<agent>] <run_id>` | Poll an asynchronous peer run and print its final output when complete (`--json` supported). |
 | `stop <peer>[/<agent>] <run_id>` | Stop the exact asynchronous peer run without targeting another turn (`--json` supported). |
 | `remove <name>` | Remove a peer from the registry (the `.env` key entry is left in place). |
+
+`peer check` makes one direct `GET /health/detailed` request (under the profile
+prefix for a named agent) without following redirects or using an HTTP proxy.
+The network probe has a five-second budget covering DNS, connection and response
+reading. It sends the saved bearer key only over verified HTTPS. For an HTTP URL
+it sends an unauthenticated request and reports `skipped_plaintext` if a key was
+configured. HTTP 401 and 403 are shown explicitly; with a bearer key sent they
+report `rejected`. A successful health response reports the gateway's own
+readiness, not proof that the peer checked the key (`not_verified`) or that an
+agent turn works. Because this probe cannot establish authenticated readiness,
+it exits `1` even when readiness is `ok`; invalid command usage exits `2`.
+The diagnostic prints no addresses, credentials, or raw server responses.
+`inbound` is always `not_tested`; to check the reverse direction, run the check
+from an authorized machine with this gateway registered as its peer.
 
 When at least one peer is registered, the Agents messaging protocol
 (`agent.bot_mode_protocol`) taught to every canonical Bot Chat automatically
